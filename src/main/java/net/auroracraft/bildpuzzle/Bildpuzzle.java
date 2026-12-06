@@ -24,6 +24,8 @@ import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 
 import org.bukkit.Bukkit;
+import org.bukkit.Location;
+import org.bukkit.Tag;
 import org.bukkit.Material;
 import org.bukkit.Sound;
 import org.bukkit.World;
@@ -39,9 +41,13 @@ import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
 import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
 import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.hanging.HangingBreakByEntityEvent;
 import org.bukkit.event.hanging.HangingBreakEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.inventory.meta.BundleMeta;
 import org.bukkit.inventory.meta.MapMeta;
@@ -58,7 +64,7 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
 
     private static final int K = 128;
     private static final int BUENDEL = 64;
-    private static final List<String> UNTER = List.of("bilder", "erstellen", "starten", "rahmen", "loesung", "pruefen",
+    private static final List<String> UNTER = List.of("bilder", "erstellen", "arena", "starten", "rahmen", "loesung", "pruefen",
             "ergebnis", "reset", "liste", "loeschen");
 
     /** Vorlage: Bild + Größe. */
@@ -72,6 +78,8 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
         final List<Integer> ids;
         final long start;
         long geloest;
+        int feld = -1;
+        long sperreBis;
 
         Instanz(String puzzle, UUID spieler, String spielerName, List<Integer> ids, long start, long geloest) {
             this.puzzle = puzzle;
@@ -96,6 +104,11 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
     private final Map<String, BufferedImage[]> kachelCache = new HashMap<>();
     private File bilderOrdner;
     private File datenDatei;
+    /** Arena: Buzzer-Block und Spielfelder (Nordwest-Ecke des 8×8-Bodens). */
+    private Block buzzer;
+    private final List<Block> felder = new ArrayList<>();
+    private static final int FELD = 8;
+    private static final long SPERRE_MS = 15_000;
 
     @Override
     public void onEnable() {
@@ -106,6 +119,7 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
         getServer().getPluginManager().registerEvents(this, this);
         // Renderer erst nach dem Laden der Welten anhängen
         Bukkit.getScheduler().runTask(this, () -> {
+            arenaLaden();
             int n = 0;
             for (Instanz in : instanzen.values()) {
                 try {
@@ -115,7 +129,7 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
                     getLogger().warning("Puzzle " + in.puzzle + " (" + in.spielerName + "): " + e.getMessage());
                 }
             }
-            getLogger().info(puzzles.size() + " Puzzle(s), " + n + " Spieler-Exemplar(e) geladen.");
+            getLogger().info(puzzles.size() + " Puzzle(s), " + n + " Spieler-Exemplar(e), " + felder.size() + " Arena-Felder geladen.");
         });
     }
 
@@ -135,6 +149,7 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
             switch (a[0].toLowerCase(Locale.ROOT)) {
                 case "bilder" -> bilder(s);
                 case "erstellen" -> erstellen(s, a);
+                case "arena" -> arena(s, a);
                 case "starten" -> starten(s, a);
                 case "rahmen" -> rahmen(s, a);
                 case "loesung" -> loesung(s, a);
@@ -155,7 +170,9 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
         msg(s, "§6§lBildpuzzle");
         msg(s, "§e/" + l + " bilder §7– Bilder in plugins/Bildpuzzle/bilder/");
         msg(s, "§e/" + l + " erstellen <name> <datei> <breite> <höhe> §7– Vorlage anlegen");
-        msg(s, "§e/" + l + " starten <name> <alle|spieler...> §7– jeder bekommt sein eigenes, gemischtes Puzzle");
+        msg(s, "§e/" + l + " arena setzen §7– Buzzer-Knopf anschauen: Felder erkennen + Rahmen legen");
+        msg(s, "§e/" + l + " arena info|leeren §7– Felder anzeigen / alle Rahmen leeren");
+        msg(s, "§e/" + l + " starten <name> <alle|spieler...> §7– jeder bekommt Feld + eigenes, gemischtes Puzzle");
         msg(s, "§e/" + l + " rahmen <alle|spieler...> [anzahl] §7– Rahmen verteilen (Standard 64)");
         msg(s, "§e/" + l + " loesung <name> §7– eigenes Exemplar sortiert (Vorschau)");
         msg(s, "§e/" + l + " pruefen §7– ein Teil im Puzzle anschauen, Stand anzeigen");
@@ -212,6 +229,211 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
         msg(s, "§7Starten: §f/puzzle starten " + name + " alle");
     }
 
+    private void arena(CommandSender s, String[] a) {
+        String sub = a.length > 1 ? a[1].toLowerCase(Locale.ROOT) : "info";
+        switch (sub) {
+            case "setzen" -> {
+                if (!(s instanceof Player p)) {
+                    msg(s, "§cNur im Spiel.");
+                    return;
+                }
+                Block b = p.getTargetBlockExact(8);
+                if (b == null || !Tag.BUTTONS.isTagged(b.getType())) {
+                    msg(s, "§cSchau den Buzzer-Knopf an (max. 8 Blöcke).");
+                    return;
+                }
+                buzzer = b;
+                felderSuchen();
+                int rahmenNeu = 0;
+                for (Block f : felder) {
+                    rahmenNeu += rahmenLegen(f);
+                }
+                speichern();
+                msg(s, "§aArena gesetzt: §e" + felder.size() + " Felder §aerkannt, §e" + rahmenNeu + " §aRahmen neu gelegt.");
+                if (felder.size() != 32) {
+                    msg(s, "§6Hinweis: erwartet waren 32 Felder – Arena vollständig eingefügt und geladen?");
+                }
+            }
+            case "leeren" -> {
+                int n = 0;
+                for (int i = 0; i < felder.size(); i++) {
+                    n += feldLeeren(i);
+                }
+                msg(s, "§a" + n + " Puzzleteile aus den Rahmen entfernt.");
+            }
+            default -> {
+                if (buzzer == null) {
+                    msg(s, "§7Keine Arena gesetzt. §f/puzzle arena setzen §7(Buzzer anschauen)");
+                    return;
+                }
+                msg(s, "§6Arena: §fBuzzer " + buzzer.getWorld().getName() + " " + buzzer.getX() + " " + buzzer.getY() + " " + buzzer.getZ()
+                        + "§6, §f" + felder.size() + " Felder");
+            }
+        }
+    }
+
+    /** Sucht 8×8-Flächen aus smooth_quartz (mit Luft darüber) rund um den Buzzer. */
+    private void felderSuchen() {
+        felder.clear();
+        World w = buzzer.getWorld();
+        int r = 64;
+        java.util.Set<Long> gesehen = new java.util.HashSet<>();
+        List<Block> gefunden = new ArrayList<>();
+        for (int dy = -8; dy <= 2; dy++) {
+            for (int dx = -r; dx <= r; dx++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    Block b = w.getBlockAt(buzzer.getX() + dx, buzzer.getY() + dy, buzzer.getZ() + dz);
+                    if (b.getType() != Material.SMOOTH_QUARTZ || gesehen.contains(schl(b))) {
+                        continue;
+                    }
+                    // zusammenhängende Fläche (gleiche Höhe) einsammeln
+                    List<Block> flaeche = new ArrayList<>();
+                    java.util.ArrayDeque<Block> q = new java.util.ArrayDeque<>();
+                    q.add(b);
+                    gesehen.add(schl(b));
+                    while (!q.isEmpty() && flaeche.size() <= 400) {
+                        Block c = q.poll();
+                        flaeche.add(c);
+                        for (BlockFace f : List.of(BlockFace.NORTH, BlockFace.SOUTH, BlockFace.EAST, BlockFace.WEST)) {
+                            Block n = c.getRelative(f);
+                            if (n.getType() == Material.SMOOTH_QUARTZ && gesehen.add(schl(n))) {
+                                q.add(n);
+                            }
+                        }
+                    }
+                    int minX = flaeche.stream().mapToInt(Block::getX).min().orElse(0);
+                    int maxX = flaeche.stream().mapToInt(Block::getX).max().orElse(0);
+                    int minZ = flaeche.stream().mapToInt(Block::getZ).min().orElse(0);
+                    int maxZ = flaeche.stream().mapToInt(Block::getZ).max().orElse(0);
+                    if (flaeche.size() == FELD * FELD && maxX - minX == FELD - 1 && maxZ - minZ == FELD - 1) {
+                        gefunden.add(w.getBlockAt(minX, b.getY(), minZ));
+                    }
+                }
+            }
+        }
+        gefunden.sort(Comparator.<Block>comparingInt(Block::getZ).thenComparingInt(Block::getX));
+        felder.addAll(gefunden);
+    }
+
+    private static long schl(Block b) {
+        return ((long) b.getX() & 0x3FFFFFF) << 38 | ((long) b.getZ() & 0x3FFFFFF) << 12 | (b.getY() & 0xFFF);
+    }
+
+    /** Legt auf jedem Feldblock einen Rahmen (nach oben), falls keiner da ist. */
+    private int rahmenLegen(Block feld) {
+        int n = 0;
+        for (int dx = 0; dx < FELD; dx++) {
+            for (int dz = 0; dz < FELD; dz++) {
+                Block luft = feld.getRelative(dx, 1, dz);
+                if (rahmen(luft, BlockFace.UP) != null || !luft.getType().isAir()) {
+                    continue;
+                }
+                feld.getWorld().spawn(luft.getLocation(), ItemFrame.class, fr -> fr.setFacingDirection(BlockFace.UP, true));
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private int feldLeeren(int feldNr) {
+        int n = 0;
+        Block feld = felder.get(feldNr);
+        for (int dx = 0; dx < FELD; dx++) {
+            for (int dz = 0; dz < FELD; dz++) {
+                ItemFrame fr = rahmen(feld.getRelative(dx, 1, dz), BlockFace.UP);
+                if (fr != null && fr.getItem().getType() != Material.AIR) {
+                    fr.setItem(null);
+                    n++;
+                }
+            }
+        }
+        return n;
+    }
+
+    /** Feldnummer eines Rahmens, sonst -1. */
+    private int feldVon(ItemFrame fr) {
+        if (fr.getFacing() != BlockFace.UP) {
+            return -1;
+        }
+        Block b = fr.getLocation().getBlock();
+        for (int i = 0; i < felder.size(); i++) {
+            Block f = felder.get(i);
+            if (f.getWorld().equals(b.getWorld()) && b.getY() == f.getY() + 1
+                    && b.getX() >= f.getX() && b.getX() < f.getX() + FELD && b.getZ() >= f.getZ() && b.getZ() < f.getZ() + FELD) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** Richtig liegende Teile eines Feldes (beste der vier Ausrichtungen, alle Teile gleich gedreht). */
+    private int feldBewerten(int feldNr, Instanz in, Puzzle pz) {
+        Block feld = felder.get(feldNr);
+        int b = pz.breite();
+        int h = pz.hoehe();
+        int bestes = 0;
+        for (int o = 0; o < 4; o++) {
+            int richtig = 0;
+            org.bukkit.Rotation rot = null;
+            boolean einheitlich = true;
+            for (int y = 0; y < h; y++) {
+                for (int x = 0; x < b; x++) {
+                    int cx;
+                    int cz;
+                    switch (o) {
+                        case 0 -> { cx = x; cz = y; }
+                        case 1 -> { cx = h - 1 - y; cz = x; }
+                        case 2 -> { cx = b - 1 - x; cz = h - 1 - y; }
+                        default -> { cx = y; cz = b - 1 - x; }
+                    }
+                    if (cx >= FELD || cz >= FELD) {
+                        continue;
+                    }
+                    ItemFrame fr = rahmen(feld.getRelative(cx, 1, cz), BlockFace.UP);
+                    if (fr == null) {
+                        continue;
+                    }
+                    Teil t = teil(fr.getItem());
+                    if (t == null || t.instanz() != in) {
+                        continue;
+                    }
+                    if (rot == null) {
+                        rot = fr.getRotation();
+                    } else if (rot != fr.getRotation()) {
+                        einheitlich = false;
+                    }
+                    if (t.index() == y * b + x) {
+                        richtig++;
+                    }
+                }
+            }
+            if (!einheitlich) {
+                richtig = Math.min(richtig, b * h - 1);
+            }
+            bestes = Math.max(bestes, richtig);
+        }
+        return bestes;
+    }
+
+    private Location feldStart(int feldNr) {
+        Block f = felder.get(feldNr);
+        Location l = f.getLocation().add(FELD / 2.0, 1, FELD + 1.5);
+        l.setYaw(180f);
+        l.setPitch(45f);
+        return l;
+    }
+
+    /** Laufendes Exemplar eines Spielers in der Arena. */
+    private Instanz arenaInstanz(UUID u) {
+        Instanz best = null;
+        for (Instanz in : instanzen.values()) {
+            if (in.spieler.equals(u) && in.feld >= 0 && (best == null || in.start > best.start)) {
+                best = in;
+            }
+        }
+        return best;
+    }
+
     private void starten(CommandSender s, String[] a) throws IOException {
         Puzzle pz = puzzle(s, a);
         if (pz == null) {
@@ -223,6 +445,27 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
         }
         BufferedImage[] k = kacheln(pz);
         int teileAnzahl = pz.breite() * pz.hoehe();
+        boolean mitArena = buzzer != null && !felder.isEmpty();
+        if (mitArena) {
+            if (pz.breite() > FELD || pz.hoehe() > FELD) {
+                msg(s, "§cIn der Arena passen höchstens " + FELD + "×" + FELD + " Teile.");
+                return;
+            }
+            if (ziel.size() > felder.size()) {
+                msg(s, "§c" + ziel.size() + " Spieler, aber nur " + felder.size() + " Felder.");
+                return;
+            }
+            // alte Arena-Exemplare beenden und Felder leeren
+            for (Instanz alt : new ArrayList<>(instanzen.values())) {
+                if (alt.feld >= 0) {
+                    alt.feld = -1;
+                }
+            }
+            for (int i = 0; i < felder.size(); i++) {
+                feldLeeren(i);
+            }
+        }
+        int feldNr = 0;
         for (Player p : ziel) {
             entfernen(instanzen.get(pz.name() + ":" + p.getUniqueId()));
             List<Integer> ids = new ArrayList<>();
@@ -233,6 +476,10 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
                 ids.add(v.getId());
             }
             Instanz in = new Instanz(pz.name(), p.getUniqueId(), p.getName(), ids, System.currentTimeMillis(), 0);
+            if (mitArena) {
+                in.feld = feldNr++;
+                p.teleport(feldStart(in.feld));
+            }
             merken(in);
             List<Integer> reihenfolge = new ArrayList<>();
             for (int i = 0; i < teileAnzahl; i++) {
@@ -247,7 +494,11 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
                 gib(p, bnd);
             }
             msg(p, "§6§lBildpuzzle §e" + pz.name() + "§6: Deine " + teileAnzahl + " Teile sind im Bündel. §7Rechtsklick mit dem Bündel nimmt ein Teil heraus.");
-            msg(p, "§7Lege das Bild " + pz.breite() + "×" + pz.hoehe() + " in Rahmen zusammen – die Zeit läuft!");
+            if (in.feld >= 0) {
+                msg(p, "§7Lege das Bild auf §eFeld " + (in.feld + 1) + " §7zusammen und drück dann den §cBuzzer §7in der Mitte – die Zeit läuft!");
+            } else {
+                msg(p, "§7Lege das Bild " + pz.breite() + "×" + pz.hoehe() + " in Rahmen zusammen – die Zeit läuft!");
+            }
             p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1.2f);
         }
         speichern();
@@ -361,6 +612,9 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
                 n++;
             }
         }
+        for (int i = 0; i < felder.size(); i++) {
+            feldLeeren(i);
+        }
         speichern();
         msg(s, "§a" + n + " Exemplare von " + pz.name() + " zurückgesetzt. §7(alte Teile werden leer – Rahmen ggf. leeren)");
     }
@@ -404,6 +658,9 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
         if (a.length == 2 && List.of("starten", "loesung", "ergebnis", "reset", "loeschen").contains(sub)) {
             return filter(new ArrayList<>(puzzles.keySet()), a[1]);
         }
+        if (a.length == 2 && sub.equals("arena")) {
+            return filter(List.of("setzen", "info", "leeren"), a[1]);
+        }
         if (a.length == 3 && sub.equals("erstellen")) {
             String[] n = bilderOrdner.list();
             return n == null ? List.of() : filter(Arrays.asList(n), a[2]);
@@ -419,24 +676,106 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
 
     // ================================================================ Automatische Erkennung
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    /** Rahmen in Spielfeldern: nur der eigene Spieler (oder Admin) darf Teile legen, drehen, herausnehmen. */
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onInteract(PlayerInteractEntityEvent e) {
-        if (e.getRightClicked() instanceof ItemFrame fr) {
-            spaeterPruefen(fr);
+        if (!(e.getRightClicked() instanceof ItemFrame fr)) {
+            return;
         }
+        int feld = feldVon(fr);
+        if (feld < 0) {
+            if (!e.isCancelled() && felder.isEmpty()) {
+                spaeterPruefen(fr);
+            }
+            return;
+        }
+        Player p = e.getPlayer();
+        if (p.hasPermission("bildpuzzle.admin") && p.isSneaking()) {
+            e.setCancelled(false);
+            return;
+        }
+        Instanz in = arenaInstanz(p.getUniqueId());
+        boolean erlaubt = in != null && in.feld == feld && in.geloest == 0;
+        if (erlaubt && fr.getItem().getType() == Material.AIR) {
+            ItemStack hand = e.getHand() == EquipmentSlot.OFF_HAND ? p.getInventory().getItemInOffHand() : p.getInventory().getItemInMainHand();
+            Teil t = teil(hand);
+            erlaubt = t != null && t.instanz() == in; // nur eigene Teile ablegen
+        }
+        e.setCancelled(!erlaubt);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onSchlag(EntityDamageByEntityEvent e) {
-        if (e.getEntity() instanceof ItemFrame fr) {
-            spaeterPruefen(fr);
+        if (!(e.getEntity() instanceof ItemFrame fr)) {
+            return;
         }
+        int feld = feldVon(fr);
+        if (feld < 0) {
+            if (!e.isCancelled() && felder.isEmpty()) {
+                spaeterPruefen(fr);
+            }
+            return;
+        }
+        boolean erlaubt = false;
+        if (e.getDamager() instanceof Player p) {
+            if (p.hasPermission("bildpuzzle.admin") && p.isSneaking()) {
+                erlaubt = true;
+            } else {
+                Instanz in = arenaInstanz(p.getUniqueId());
+                erlaubt = in != null && in.feld == feld && in.geloest == 0;
+            }
+        }
+        e.setCancelled(!erlaubt);
     }
 
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    /** Rahmen in Spielfeldern gehen nie kaputt (außer Admin schleichend). */
+    @EventHandler(priority = EventPriority.HIGHEST)
     public void onBruch(HangingBreakEvent e) {
-        if (e.getEntity() instanceof ItemFrame fr) {
-            spaeterPruefen(fr);
+        if (!(e.getEntity() instanceof ItemFrame fr) || feldVon(fr) < 0) {
+            return;
+        }
+        if (e instanceof HangingBreakByEntityEvent be && be.getRemover() instanceof Player p
+                && p.hasPermission("bildpuzzle.admin") && p.isSneaking()) {
+            return;
+        }
+        e.setCancelled(true);
+    }
+
+    /** Buzzer: Abgabe des eigenen Feldes. */
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void onBuzzer(PlayerInteractEvent e) {
+        if (buzzer == null || e.getAction() != Action.RIGHT_CLICK_BLOCK || e.getHand() != EquipmentSlot.HAND
+                || e.getClickedBlock() == null || !e.getClickedBlock().equals(buzzer)) {
+            return;
+        }
+        Player p = e.getPlayer();
+        Instanz in = arenaInstanz(p.getUniqueId());
+        if (in == null) {
+            msg(p, "§7Du spielst gerade kein Puzzle.");
+            return;
+        }
+        if (in.geloest > 0) {
+            msg(p, "§aDu hast schon abgegeben – " + zeit(in.geloest - in.start) + ".");
+            return;
+        }
+        long jetzt = System.currentTimeMillis();
+        if (jetzt < in.sperreBis) {
+            msg(p, "§cBuzzer gesperrt – noch " + ((in.sperreBis - jetzt + 999) / 1000) + " s.");
+            return;
+        }
+        Puzzle pz = puzzles.get(in.puzzle);
+        if (pz == null) {
+            return;
+        }
+        int gesamt = pz.breite() * pz.hoehe();
+        int richtig = feldBewerten(in.feld, in, pz);
+        if (richtig == gesamt) {
+            geloest(in);
+        } else {
+            in.sperreBis = jetzt + SPERRE_MS;
+            msg(p, "§c§lNoch nicht richtig! §7" + richtig + "/" + gesamt + " Teile stimmen. §cBuzzer 15 s gesperrt.");
+            p.playSound(p.getLocation(), Sound.BLOCK_NOTE_BLOCK_BASS, 1f, 0.6f);
+            getLogger().info("Buzzer falsch: " + in.spielerName + " " + richtig + "/" + gesamt);
         }
     }
 
@@ -465,7 +804,7 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
         long platz = instanzen.values().stream().filter(x -> x.puzzle.equals(in.puzzle) && x.geloest > 0).count();
         Bukkit.broadcast(LegacyComponentSerializer.legacySection().deserialize(
                 "§6§l🏆 " + in.spielerName + " §ahat das Puzzle §e" + in.puzzle + " §ain §e" + zeit(in.geloest - in.start)
-                        + " §agelöst – §6§lPlatz " + platz + "§a!"));
+                        + " §agelöst – §6§lPlatz " + platz + "§a!" + (in.feld >= 0 ? " §7(Feld " + (in.feld + 1) + ")" : "")));
         Player p = Bukkit.getPlayer(in.spieler);
         if (p != null) {
             p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1f);
@@ -725,6 +1064,26 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
 
     // ================================================================ Speicher
 
+    private void arenaLaden() {
+        if (!datenDatei.isFile()) {
+            return;
+        }
+        YamlConfiguration y = YamlConfiguration.loadConfiguration(datenDatei);
+        World w = Bukkit.getWorld(y.getString("arena.welt", ""));
+        List<Integer> bz = y.getIntegerList("arena.buzzer");
+        if (w == null || bz.size() != 3) {
+            return;
+        }
+        buzzer = w.getBlockAt(bz.get(0), bz.get(1), bz.get(2));
+        felder.clear();
+        for (String f : y.getStringList("arena.felder")) {
+            String[] t = f.split(",");
+            if (t.length == 3) {
+                felder.add(w.getBlockAt(Integer.parseInt(t[0]), Integer.parseInt(t[1]), Integer.parseInt(t[2])));
+            }
+        }
+    }
+
     private void laden() {
         if (!datenDatei.isFile()) {
             return;
@@ -752,8 +1111,10 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
                         continue;
                     }
                     try {
-                        merken(new Instanz(n, UUID.fromString(u), c.getString("spieler", "?"), c.getIntegerList("ids"),
-                                c.getLong("start"), c.getLong("geloest")));
+                        Instanz in = new Instanz(n, UUID.fromString(u), c.getString("spieler", "?"), c.getIntegerList("ids"),
+                                c.getLong("start"), c.getLong("geloest"));
+                        in.feld = c.getInt("feld", -1);
+                        merken(in);
                     } catch (IllegalArgumentException ignored) {
                         // kaputte UUID überspringen
                     }
@@ -776,6 +1137,16 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
             y.set(p + "ids", in.ids);
             y.set(p + "start", in.start);
             y.set(p + "geloest", in.geloest);
+            y.set(p + "feld", in.feld);
+        }
+        if (buzzer != null) {
+            y.set("arena.welt", buzzer.getWorld().getName());
+            y.set("arena.buzzer", List.of(buzzer.getX(), buzzer.getY(), buzzer.getZ()));
+            List<String> f = new ArrayList<>();
+            for (Block b : felder) {
+                f.add(b.getX() + "," + b.getY() + "," + b.getZ());
+            }
+            y.set("arena.felder", f);
         }
         try {
             y.save(datenDatei);
