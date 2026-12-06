@@ -8,11 +8,13 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.UUID;
 
 import javax.imageio.ImageIO;
 
@@ -23,39 +25,75 @@ import net.kyori.adventure.text.serializer.legacy.LegacyComponentSerializer;
 
 import org.bukkit.Bukkit;
 import org.bukkit.Material;
+import org.bukkit.Sound;
 import org.bukkit.World;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
-import org.bukkit.command.TabCompleter;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.ItemFrame;
 import org.bukkit.entity.Player;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.hanging.HangingBreakEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
 import org.bukkit.inventory.ItemStack;
+import org.bukkit.inventory.meta.BundleMeta;
 import org.bukkit.inventory.meta.MapMeta;
 import org.bukkit.map.MapRenderer;
 import org.bukkit.map.MapView;
 import org.bukkit.plugin.java.JavaPlugin;
 
 /**
- * Bildpuzzle – zerlegt ein Bild in Breite×Höhe Karten, verteilt die Teile gemischt
- * und prüft, ob sie in den Rahmen richtig liegen. Nur Paper-API, keine NMS.
+ * Bildpuzzle – jeder Spieler bekommt sein eigenes Exemplar (eigene Karten-IDs) eines Bildes,
+ * zerlegt in Breite×Höhe Teile, gemischt in Bündeln. Fertige Puzzles werden automatisch erkannt
+ * und mit Zeit und Platz angesagt. Nur Paper-API, keine NMS.
  */
-public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
+public final class Bildpuzzle extends JavaPlugin implements Listener {
 
     private static final int K = 128;
-    private static final List<String> UNTER = List.of("erstellen", "geben", "loesung", "pruefen", "liste", "bilder", "loeschen");
+    private static final int BUENDEL = 64;
+    private static final List<String> UNTER = List.of("bilder", "erstellen", "starten", "rahmen", "loesung", "pruefen",
+            "ergebnis", "reset", "liste", "loeschen");
 
-    /** Gespeichertes Puzzle. */
-    private record Puzzle(String name, String datei, int breite, int hoehe, List<Integer> ids) { }
+    /** Vorlage: Bild + Größe. */
+    private record Puzzle(String name, String datei, int breite, int hoehe) { }
+
+    /** Exemplar eines Spielers. */
+    private static final class Instanz {
+        final String puzzle;
+        final UUID spieler;
+        final String spielerName;
+        final List<Integer> ids;
+        final long start;
+        long geloest;
+
+        Instanz(String puzzle, UUID spieler, String spielerName, List<Integer> ids, long start, long geloest) {
+            this.puzzle = puzzle;
+            this.spieler = spieler;
+            this.spielerName = spielerName;
+            this.ids = ids;
+            this.start = start;
+            this.geloest = geloest;
+        }
+
+        String schluessel() {
+            return puzzle + ":" + spieler;
+        }
+    }
+
+    /** Karte → Exemplar + Position. */
+    private record Teil(Instanz instanz, int index) { }
 
     private final Map<String, Puzzle> puzzles = new LinkedHashMap<>();
-    /** Karten-ID → Index im Puzzle (nur zum Prüfen). */
-    private final Map<Integer, Integer> idIndex = new HashMap<>();
-    private final Map<Integer, String> idPuzzle = new HashMap<>();
+    private final Map<String, Instanz> instanzen = new LinkedHashMap<>();
+    private final Map<Integer, Teil> teile = new HashMap<>();
+    private final Map<String, BufferedImage[]> kachelCache = new HashMap<>();
     private File bilderOrdner;
     private File datenDatei;
 
@@ -65,20 +103,23 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
         bilderOrdner.mkdirs();
         datenDatei = new File(getDataFolder(), "puzzles.yml");
         laden();
+        getServer().getPluginManager().registerEvents(this, this);
         // Renderer erst nach dem Laden der Welten anhängen
         Bukkit.getScheduler().runTask(this, () -> {
-            for (Puzzle p : puzzles.values()) {
+            int n = 0;
+            for (Instanz in : instanzen.values()) {
                 try {
-                    anhaengen(p);
+                    anhaengen(in);
+                    n++;
                 } catch (IOException e) {
-                    getLogger().warning("Puzzle " + p.name() + ": Bild " + p.datei() + " nicht lesbar (" + e.getMessage() + ")");
+                    getLogger().warning("Puzzle " + in.puzzle + " (" + in.spielerName + "): " + e.getMessage());
                 }
             }
-            getLogger().info(puzzles.size() + " Puzzle(s) geladen.");
+            getLogger().info(puzzles.size() + " Puzzle(s), " + n + " Spieler-Exemplar(e) geladen.");
         });
     }
 
-    // ---------------------------------------------------------------- Befehle
+    // ================================================================ Befehle
 
     @Override
     public boolean onCommand(CommandSender s, Command cmd, String label, String[] a) {
@@ -90,15 +131,17 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
             hilfe(s, label);
             return true;
         }
-        String sub = a[0].toLowerCase(Locale.ROOT);
         try {
-            switch (sub) {
-                case "erstellen" -> erstellen(s, a);
-                case "geben" -> geben(s, a);
-                case "loesung" -> loesung(s, a);
-                case "pruefen" -> pruefen(s, a);
-                case "liste" -> liste(s);
+            switch (a[0].toLowerCase(Locale.ROOT)) {
                 case "bilder" -> bilder(s);
+                case "erstellen" -> erstellen(s, a);
+                case "starten" -> starten(s, a);
+                case "rahmen" -> rahmen(s, a);
+                case "loesung" -> loesung(s, a);
+                case "pruefen" -> pruefenBefehl(s);
+                case "ergebnis" -> ergebnis(s, a);
+                case "reset" -> reset(s, a);
+                case "liste" -> liste(s);
                 case "loeschen" -> loeschen(s, a);
                 default -> hilfe(s, label);
             }
@@ -111,23 +154,34 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
     private void hilfe(CommandSender s, String l) {
         msg(s, "§6§lBildpuzzle");
         msg(s, "§e/" + l + " bilder §7– Bilder in plugins/Bildpuzzle/bilder/");
-        msg(s, "§e/" + l + " erstellen <name> <datei> <breite> <höhe> §7– Puzzle anlegen");
-        msg(s, "§e/" + l + " geben <name> [spieler...] §7– Teile gemischt verteilen");
-        msg(s, "§e/" + l + " loesung <name> §7– Teile sortiert (Zeile für Zeile) an dich");
-        msg(s, "§e/" + l + " pruefen <name> §7– oberen linken Rahmen anschauen, dann prüfen");
-        msg(s, "§e/" + l + " liste §7| §e/" + l + " loeschen <name>");
+        msg(s, "§e/" + l + " erstellen <name> <datei> <breite> <höhe> §7– Vorlage anlegen");
+        msg(s, "§e/" + l + " starten <name> <alle|spieler...> §7– jeder bekommt sein eigenes, gemischtes Puzzle");
+        msg(s, "§e/" + l + " rahmen <alle|spieler...> [anzahl] §7– Rahmen verteilen (Standard 64)");
+        msg(s, "§e/" + l + " loesung <name> §7– eigenes Exemplar sortiert (Vorschau)");
+        msg(s, "§e/" + l + " pruefen §7– ein Teil im Puzzle anschauen, Stand anzeigen");
+        msg(s, "§e/" + l + " ergebnis <name> §7| §e/" + l + " reset <name> §7| §e/" + l + " liste §7| §e/" + l + " loeschen <name>");
+    }
+
+    private void bilder(CommandSender s) {
+        String[] n = bilderOrdner.list((d, x) -> x.matches("(?i).*\\.(png|jpe?g|gif|bmp)"));
+        if (n == null || n.length == 0) {
+            msg(s, "§7Keine Bilder in plugins/Bildpuzzle/bilder/");
+            return;
+        }
+        Arrays.sort(n);
+        msg(s, "§6Bilder: §f" + String.join(", ", n));
     }
 
     private void erstellen(CommandSender s, String[] a) throws IOException {
-        if (!(s instanceof Player p)) {
-            msg(s, "§cNur im Spiel (die Karten gehören zur Welt, in der du stehst).");
-            return;
-        }
         if (a.length < 5) {
             msg(s, "§c/puzzle erstellen <name> <datei> <breite> <höhe>");
             return;
         }
         String name = a[1].toLowerCase(Locale.ROOT);
+        if (!name.matches("[a-z0-9_\\-]{1,32}")) {
+            msg(s, "§cName nur aus a-z, 0-9, _ und - (max. 32 Zeichen).");
+            return;
+        }
         if (puzzles.containsKey(name)) {
             msg(s, "§cPuzzle '" + name + "' gibt es schon (erst löschen).");
             return;
@@ -150,60 +204,77 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
             msg(s, "§cBreite×Höhe muss zwischen 1 und 256 Teilen liegen.");
             return;
         }
-        BufferedImage[] kacheln = zerlegen(f, b, h);
-        World w = p.getWorld();
-        List<Integer> ids = new ArrayList<>();
-        for (BufferedImage k : kacheln) {
-            MapView v = Bukkit.createMap(w);
-            vorbereiten(v, k);
-            ids.add(v.getId());
-        }
-        Puzzle pz = new Puzzle(name, f.getName(), b, h, ids);
-        merken(pz);
+        Puzzle pz = new Puzzle(name, f.getName(), b, h);
+        kacheln(pz); // prüft das Bild und füllt den Cache
+        puzzles.put(name, pz);
         speichern();
-        msg(s, "§aPuzzle §e" + name + " §aangelegt: " + b + "×" + h + " = " + ids.size() + " Teile aus " + f.getName());
-        msg(s, "§7Verteilen: §f/puzzle geben " + name + " <spieler...>");
+        msg(s, "§aVorlage §e" + name + " §aangelegt: " + b + "×" + h + " = " + (b * h) + " Teile aus " + f.getName());
+        msg(s, "§7Starten: §f/puzzle starten " + name + " alle");
     }
 
-    private void geben(CommandSender s, String[] a) {
+    private void starten(CommandSender s, String[] a) throws IOException {
         Puzzle pz = puzzle(s, a);
         if (pz == null) {
             return;
         }
-        List<Player> ziel = new ArrayList<>();
-        for (int i = 2; i < a.length; i++) {
-            Player t = Bukkit.getPlayerExact(a[i]);
-            if (t == null) {
-                msg(s, "§cSpieler " + a[i] + " ist nicht online.");
-                return;
+        List<Player> ziel = spieler(s, a, 2);
+        if (ziel == null) {
+            return;
+        }
+        BufferedImage[] k = kacheln(pz);
+        int teileAnzahl = pz.breite() * pz.hoehe();
+        for (Player p : ziel) {
+            entfernen(instanzen.get(pz.name() + ":" + p.getUniqueId()));
+            List<Integer> ids = new ArrayList<>();
+            World w = p.getWorld();
+            for (int i = 0; i < teileAnzahl; i++) {
+                MapView v = Bukkit.createMap(w);
+                vorbereiten(v, k[i]);
+                ids.add(v.getId());
             }
-            ziel.add(t);
-        }
-        if (ziel.isEmpty()) {
-            if (s instanceof Player p) {
-                ziel.add(p);
-            } else {
-                msg(s, "§cSpieler angeben.");
-                return;
+            Instanz in = new Instanz(pz.name(), p.getUniqueId(), p.getName(), ids, System.currentTimeMillis(), 0);
+            merken(in);
+            List<Integer> reihenfolge = new ArrayList<>();
+            for (int i = 0; i < teileAnzahl; i++) {
+                reihenfolge.add(i);
             }
+            Collections.shuffle(reihenfolge);
+            List<ItemStack> stuecke = new ArrayList<>();
+            for (int idx : reihenfolge) {
+                stuecke.add(teilItem(in, idx));
+            }
+            for (ItemStack bnd : buendel(stuecke, pz.name())) {
+                gib(p, bnd);
+            }
+            msg(p, "§6§lBildpuzzle §e" + pz.name() + "§6: Deine " + teileAnzahl + " Teile sind im Bündel. §7Rechtsklick mit dem Bündel nimmt ein Teil heraus.");
+            msg(p, "§7Lege das Bild " + pz.breite() + "×" + pz.hoehe() + " in Rahmen zusammen – die Zeit läuft!");
+            p.playSound(p.getLocation(), Sound.ENTITY_PLAYER_LEVELUP, 1f, 1.2f);
         }
-        List<Integer> reihenfolge = new ArrayList<>();
-        for (int i = 0; i < pz.ids().size(); i++) {
-            reihenfolge.add(i);
-        }
-        Collections.shuffle(reihenfolge);
-        int n = 0;
-        for (int idx : reihenfolge) {
-            Player t = ziel.get(n++ % ziel.size());
-            gib(t, teil(pz, idx));
-        }
-        for (Player t : ziel) {
-            msg(t, "§6Du hast Puzzleteile von §e" + pz.name() + " §6bekommen!");
-        }
-        msg(s, "§a" + pz.ids().size() + " Teile gemischt an " + ziel.size() + " Spieler verteilt.");
+        speichern();
+        msg(s, "§aPuzzle §e" + pz.name() + " §agestartet für " + ziel.size() + " Spieler (" + (ziel.size() * teileAnzahl) + " Karten).");
     }
 
-    private void loesung(CommandSender s, String[] a) {
+    private void rahmen(CommandSender s, String[] a) {
+        List<Player> ziel = spieler(s, a, 1);
+        if (ziel == null) {
+            return;
+        }
+        int n = 64;
+        if (a.length >= 3 && a[a.length - 1].matches("\\d{1,3}")) {
+            n = Math.max(1, Math.min(256, Integer.parseInt(a[a.length - 1])));
+        }
+        for (Player p : ziel) {
+            int rest = n;
+            while (rest > 0) {
+                int st = Math.min(64, rest);
+                gib(p, new ItemStack(Material.ITEM_FRAME, st));
+                rest -= st;
+            }
+        }
+        msg(s, "§a" + n + " Rahmen an " + ziel.size() + " Spieler verteilt.");
+    }
+
+    private void loesung(CommandSender s, String[] a) throws IOException {
         Puzzle pz = puzzle(s, a);
         if (pz == null) {
             return;
@@ -212,79 +283,86 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
             msg(s, "§cNur im Spiel.");
             return;
         }
-        for (int i = 0; i < pz.ids().size(); i++) {
-            gib(p, teil(pz, i));
+        Instanz in = instanzen.get(pz.name() + ":" + p.getUniqueId());
+        if (in == null) {
+            BufferedImage[] k = kacheln(pz);
+            List<Integer> ids = new ArrayList<>();
+            for (BufferedImage img : k) {
+                MapView v = Bukkit.createMap(p.getWorld());
+                vorbereiten(v, img);
+                ids.add(v.getId());
+            }
+            in = new Instanz(pz.name(), p.getUniqueId(), p.getName(), ids, System.currentTimeMillis(), -1); // -1 = Vorschau, keine Wertung
+            merken(in);
+            speichern();
         }
-        msg(s, "§aTeile sortiert erhalten (Zeile für Zeile, von oben links).");
+        for (int i = 0; i < in.ids.size(); i++) {
+            gib(p, teilItem(in, i));
+        }
+        msg(s, "§aDein Exemplar sortiert erhalten (Zeile für Zeile von oben links). §7Zählt nicht für die Rangliste.");
     }
 
-    private void pruefen(CommandSender s, String[] a) {
-        Puzzle pz = puzzle(s, a);
-        if (pz == null) {
-            return;
-        }
+    private void pruefenBefehl(CommandSender s) {
         if (!(s instanceof Player p)) {
             msg(s, "§cNur im Spiel.");
             return;
         }
         Entity e = p.getTargetEntity(8);
-        if (!(e instanceof ItemFrame start)) {
-            msg(s, "§cSchau den Rahmen oben links an (max. 8 Blöcke).");
+        if (!(e instanceof ItemFrame fr)) {
+            msg(s, "§cSchau einen Rahmen mit einem Puzzleteil an (max. 8 Blöcke).");
             return;
         }
-        BlockFace f = start.getFacing();
-        int[] rechts;
-        int[] unten;
-        switch (f) {
-            case NORTH -> { rechts = new int[]{-1, 0, 0}; unten = new int[]{0, -1, 0}; }
-            case SOUTH -> { rechts = new int[]{1, 0, 0}; unten = new int[]{0, -1, 0}; }
-            case EAST -> { rechts = new int[]{0, 0, -1}; unten = new int[]{0, -1, 0}; }
-            case WEST -> { rechts = new int[]{0, 0, 1}; unten = new int[]{0, -1, 0}; }
-            case UP -> {
-                // Boden: Bildoberkante liegt in Blickrichtung des Prüfenden
-                BlockFace blick = horizontal(p.getFacing());
-                unten = new int[]{-blick.getModX(), 0, -blick.getModZ()};
-                BlockFace r = rechtsVon(blick);
-                rechts = new int[]{r.getModX(), 0, r.getModZ()};
-            }
-            default -> {
-                msg(s, "§cRahmen an der Decke werden nicht unterstützt.");
-                return;
-            }
+        Teil t = teil(fr.getItem());
+        if (t == null) {
+            msg(s, "§cIn diesem Rahmen liegt kein Puzzleteil.");
+            return;
         }
-        Block b0 = start.getLocation().getBlock();
-        int richtig = 0;
-        int leer = 0;
-        int gedreht = 0;
-        List<String> falsch = new ArrayList<>();
-        for (int y = 0; y < pz.hoehe(); y++) {
-            for (int x = 0; x < pz.breite(); x++) {
-                Block b = b0.getRelative(rechts[0] * x + unten[0] * y, rechts[1] * x + unten[1] * y, rechts[2] * x + unten[2] * y);
-                ItemFrame fr = rahmen(b, f);
-                Integer idx = fr == null ? null : index(fr.getItem(), pz);
-                if (idx == null) {
-                    leer++;
-                } else if (idx == y * pz.breite() + x) {
-                    if (fr.getRotation() == start.getRotation()) {
-                        richtig++;
-                    } else {
-                        gedreht++;
-                    }
-                } else if (falsch.size() < 8) {
-                    falsch.add("(" + (x + 1) + "|" + (y + 1) + ")");
-                }
-            }
-        }
+        Puzzle pz = puzzles.get(t.instanz().puzzle);
         int gesamt = pz.breite() * pz.hoehe();
-        if (richtig == gesamt) {
-            msg(s, "§a§l✔ Gelöst! §aAlle " + gesamt + " Teile liegen richtig.");
-        } else {
-            msg(s, "§e" + richtig + "§7/" + gesamt + " richtig, §c" + (gesamt - richtig - leer - gedreht) + " §7falsch, §6"
-                    + gedreht + " §7gedreht, §8" + leer + " §7leer.");
-            if (!falsch.isEmpty()) {
-                msg(s, "§7Falsch u. a. (Spalte|Zeile): §f" + String.join(" ", falsch));
+        int richtig = bewerten(fr, t, pz);
+        msg(s, "§e" + t.instanz().spielerName + "§7: §e" + richtig + "§7/" + gesamt + " Teile richtig"
+                + (t.instanz().geloest > 0 ? " §a(gelöst in " + zeit(t.instanz().geloest - t.instanz().start) + ")" : ""));
+    }
+
+    private void ergebnis(CommandSender s, String[] a) {
+        Puzzle pz = puzzle(s, a);
+        if (pz == null) {
+            return;
+        }
+        List<Instanz> fertig = new ArrayList<>();
+        int offen = 0;
+        for (Instanz in : instanzen.values()) {
+            if (!in.puzzle.equals(pz.name())) {
+                continue;
+            }
+            if (in.geloest > 0) {
+                fertig.add(in);
+            } else if (in.geloest == 0) {
+                offen++;
             }
         }
+        fertig.sort(Comparator.comparingLong(in -> in.geloest - in.start));
+        msg(s, "§6§lErgebnis " + pz.name() + " §7(" + fertig.size() + " fertig, " + offen + " noch dabei)");
+        int platz = 1;
+        for (Instanz in : fertig) {
+            msg(s, "§e" + platz++ + ". §f" + in.spielerName + " §7– " + zeit(in.geloest - in.start));
+        }
+    }
+
+    private void reset(CommandSender s, String[] a) {
+        Puzzle pz = puzzle(s, a);
+        if (pz == null) {
+            return;
+        }
+        int n = 0;
+        for (Instanz in : new ArrayList<>(instanzen.values())) {
+            if (in.puzzle.equals(pz.name())) {
+                entfernen(in);
+                n++;
+            }
+        }
+        speichern();
+        msg(s, "§a" + n + " Exemplare von " + pz.name() + " zurückgesetzt. §7(alte Teile werden leer – Rahmen ggf. leeren)");
     }
 
     private void liste(CommandSender s) {
@@ -293,18 +371,9 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
             return;
         }
         for (Puzzle pz : puzzles.values()) {
-            msg(s, "§e" + pz.name() + " §7– " + pz.breite() + "×" + pz.hoehe() + ", Bild " + pz.datei());
+            long n = instanzen.values().stream().filter(in -> in.puzzle.equals(pz.name())).count();
+            msg(s, "§e" + pz.name() + " §7– " + pz.breite() + "×" + pz.hoehe() + ", Bild " + pz.datei() + ", " + n + " Spieler-Exemplar(e)");
         }
-    }
-
-    private void bilder(CommandSender s) {
-        String[] n = bilderOrdner.list((d, x) -> x.matches("(?i).*\\.(png|jpe?g|gif|bmp)"));
-        if (n == null || n.length == 0) {
-            msg(s, "§7Keine Bilder in plugins/Bildpuzzle/bilder/");
-            return;
-        }
-        Arrays.sort(n);
-        msg(s, "§6Bilder: §f" + String.join(", ", n));
     }
 
     private void loeschen(CommandSender s, String[] a) {
@@ -312,13 +381,15 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
         if (pz == null) {
             return;
         }
-        puzzles.remove(pz.name());
-        for (int id : pz.ids()) {
-            idIndex.remove(id);
-            idPuzzle.remove(id);
+        for (Instanz in : new ArrayList<>(instanzen.values())) {
+            if (in.puzzle.equals(pz.name())) {
+                entfernen(in);
+            }
         }
+        puzzles.remove(pz.name());
+        kachelCache.remove(pz.name());
         speichern();
-        msg(s, "§aPuzzle " + pz.name() + " gelöscht. §7(vorhandene Teile werden nach dem Neustart leer)");
+        msg(s, "§aPuzzle " + pz.name() + " gelöscht.");
     }
 
     @Override
@@ -330,22 +401,125 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
             return filter(UNTER, a[0]);
         }
         String sub = a[0].toLowerCase(Locale.ROOT);
-        if (a.length == 2 && !sub.equals("erstellen") && !sub.equals("liste") && !sub.equals("bilder")) {
+        if (a.length == 2 && List.of("starten", "loesung", "ergebnis", "reset", "loeschen").contains(sub)) {
             return filter(new ArrayList<>(puzzles.keySet()), a[1]);
         }
         if (a.length == 3 && sub.equals("erstellen")) {
             String[] n = bilderOrdner.list();
             return n == null ? List.of() : filter(Arrays.asList(n), a[2]);
         }
-        if (a.length >= 3 && sub.equals("geben")) {
+        if ((a.length >= 3 && sub.equals("starten")) || (a.length >= 2 && sub.equals("rahmen"))) {
             List<String> n = new ArrayList<>();
+            n.add("alle");
             Bukkit.getOnlinePlayers().forEach(p -> n.add(p.getName()));
             return filter(n, a[a.length - 1]);
         }
         return List.of();
     }
 
-    // ---------------------------------------------------------------- Hilfen
+    // ================================================================ Automatische Erkennung
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onInteract(PlayerInteractEntityEvent e) {
+        if (e.getRightClicked() instanceof ItemFrame fr) {
+            spaeterPruefen(fr);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onSchlag(EntityDamageByEntityEvent e) {
+        if (e.getEntity() instanceof ItemFrame fr) {
+            spaeterPruefen(fr);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void onBruch(HangingBreakEvent e) {
+        if (e.getEntity() instanceof ItemFrame fr) {
+            spaeterPruefen(fr);
+        }
+    }
+
+    private void spaeterPruefen(ItemFrame fr) {
+        Bukkit.getScheduler().runTask(this, () -> {
+            if (!fr.isValid()) {
+                return;
+            }
+            Teil t = teil(fr.getItem());
+            if (t == null || t.instanz().geloest != 0) {
+                return;
+            }
+            Puzzle pz = puzzles.get(t.instanz().puzzle);
+            if (pz == null) {
+                return;
+            }
+            if (bewerten(fr, t, pz) == pz.breite() * pz.hoehe()) {
+                geloest(t.instanz());
+            }
+        });
+    }
+
+    private void geloest(Instanz in) {
+        in.geloest = System.currentTimeMillis();
+        speichern();
+        long platz = instanzen.values().stream().filter(x -> x.puzzle.equals(in.puzzle) && x.geloest > 0).count();
+        Bukkit.broadcast(LegacyComponentSerializer.legacySection().deserialize(
+                "§6§l🏆 " + in.spielerName + " §ahat das Puzzle §e" + in.puzzle + " §ain §e" + zeit(in.geloest - in.start)
+                        + " §agelöst – §6§lPlatz " + platz + "§a!"));
+        Player p = Bukkit.getPlayer(in.spieler);
+        if (p != null) {
+            p.playSound(p.getLocation(), Sound.UI_TOAST_CHALLENGE_COMPLETE, 1f, 1f);
+        }
+        getLogger().info("Gelöst: " + in.spielerName + " / " + in.puzzle + " / " + zeit(in.geloest - in.start) + " / Platz " + platz);
+    }
+
+    /**
+     * Zählt richtig liegende Teile des Exemplars – ausgehend vom angeschauten/geänderten Rahmen.
+     * Wand: Ausrichtung aus der Blickrichtung des Rahmens. Boden/Decke: alle vier Richtungen probieren.
+     */
+    private int bewerten(ItemFrame anker, Teil t, Puzzle pz) {
+        BlockFace f = anker.getFacing();
+        List<int[][]> richtungen = new ArrayList<>();
+        switch (f) {
+            case NORTH -> richtungen.add(new int[][]{{-1, 0, 0}, {0, -1, 0}});
+            case SOUTH -> richtungen.add(new int[][]{{1, 0, 0}, {0, -1, 0}});
+            case EAST -> richtungen.add(new int[][]{{0, 0, -1}, {0, -1, 0}});
+            case WEST -> richtungen.add(new int[][]{{0, 0, 1}, {0, -1, 0}});
+            default -> {
+                for (BlockFace oben : List.of(BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST)) {
+                    BlockFace r = rechtsVon(oben);
+                    richtungen.add(new int[][]{{r.getModX(), 0, r.getModZ()}, {-oben.getModX(), 0, -oben.getModZ()}});
+                }
+            }
+        }
+        int ax = t.index() % pz.breite();
+        int ay = t.index() / pz.breite();
+        Block ab = anker.getLocation().getBlock();
+        int bestes = 0;
+        for (int[][] rd : richtungen) {
+            int[] r = rd[0];
+            int[] d = rd[1];
+            Block ursprung = ab.getRelative(-(r[0] * ax + d[0] * ay), -(r[1] * ax + d[1] * ay), -(r[2] * ax + d[2] * ay));
+            int richtig = 0;
+            for (int y = 0; y < pz.hoehe(); y++) {
+                for (int x = 0; x < pz.breite(); x++) {
+                    Block b = ursprung.getRelative(r[0] * x + d[0] * y, r[1] * x + d[1] * y, r[2] * x + d[2] * y);
+                    ItemFrame fr = rahmen(b, f);
+                    if (fr == null || fr.getRotation() != anker.getRotation()) {
+                        continue;
+                    }
+                    Teil tt = teil(fr.getItem());
+                    if (tt != null && tt.instanz() == t.instanz() && tt.index() == y * pz.breite() + x) {
+                        richtig++;
+                    }
+                }
+            }
+            bestes = Math.max(bestes, richtig);
+        }
+        return bestes;
+    }
+
+    // ================================================================ Hilfen
 
     private Puzzle puzzle(CommandSender s, String[] a) {
         if (a.length < 2) {
@@ -357,6 +531,37 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
             msg(s, "§cPuzzle '" + a[1] + "' gibt es nicht. §7/puzzle liste");
         }
         return pz;
+    }
+
+    /** Spieler ab Argument {@code ab}; "alle" = alle Online-Spieler; leer = Absender. Zahlen am Ende werden übersprungen. */
+    private List<Player> spieler(CommandSender s, String[] a, int ab) {
+        List<Player> ziel = new ArrayList<>();
+        for (int i = ab; i < a.length; i++) {
+            if (a[i].equalsIgnoreCase("alle")) {
+                ziel.addAll(Bukkit.getOnlinePlayers());
+                continue;
+            }
+            if (a[i].matches("\\d{1,3}") && i == a.length - 1) {
+                continue;
+            }
+            Player t = Bukkit.getPlayerExact(a[i]);
+            if (t == null) {
+                msg(s, "§cSpieler " + a[i] + " ist nicht online.");
+                return null;
+            }
+            if (!ziel.contains(t)) {
+                ziel.add(t);
+            }
+        }
+        if (ziel.isEmpty()) {
+            if (s instanceof Player p) {
+                ziel.add(p);
+            } else {
+                msg(s, "§cSpieler angeben (oder 'alle').");
+                return null;
+            }
+        }
+        return ziel;
     }
 
     private File bildDatei(String n) {
@@ -371,11 +576,21 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
         return null;
     }
 
-    private BufferedImage[] zerlegen(File f, int b, int h) throws IOException {
+    private BufferedImage[] kacheln(Puzzle pz) throws IOException {
+        BufferedImage[] k = kachelCache.get(pz.name());
+        if (k != null) {
+            return k;
+        }
+        File f = bildDatei(pz.datei());
+        if (f == null) {
+            throw new IOException("Datei " + pz.datei() + " fehlt");
+        }
         BufferedImage src = ImageIO.read(f);
         if (src == null) {
             throw new IOException("kein unterstütztes Bildformat");
         }
+        int b = pz.breite();
+        int h = pz.hoehe();
         int bw = b * K;
         int bh = h * K;
         double sk = Math.max((double) bw / src.getWidth(), (double) bh / src.getHeight());
@@ -387,12 +602,13 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
         g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY);
         g.drawImage(src, (bw - sw) / 2, (bh - sh) / 2, sw, sh, null);
         g.dispose();
-        BufferedImage[] k = new BufferedImage[b * h];
+        k = new BufferedImage[b * h];
         for (int y = 0; y < h; y++) {
             for (int x = 0; x < b; x++) {
                 k[y * b + x] = gross.getSubimage(x * K, y * K, K, K);
             }
         }
+        kachelCache.put(pz.name(), k);
         return k;
     }
 
@@ -406,49 +622,67 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
         v.addRenderer(new KachelRenderer(k));
     }
 
-    private void anhaengen(Puzzle pz) throws IOException {
-        File f = bildDatei(pz.datei());
-        if (f == null) {
-            throw new IOException("Datei fehlt");
+    @SuppressWarnings("deprecation")
+    private void anhaengen(Instanz in) throws IOException {
+        Puzzle pz = puzzles.get(in.puzzle);
+        if (pz == null) {
+            throw new IOException("Vorlage fehlt");
         }
-        BufferedImage[] k = zerlegen(f, pz.breite(), pz.hoehe());
-        for (int i = 0; i < pz.ids().size() && i < k.length; i++) {
-            @SuppressWarnings("deprecation")
-            MapView v = Bukkit.getMap(pz.ids().get(i));
+        BufferedImage[] k = kacheln(pz);
+        for (int i = 0; i < in.ids.size() && i < k.length; i++) {
+            MapView v = Bukkit.getMap(in.ids.get(i));
             if (v != null) {
                 vorbereiten(v, k[i]);
             }
         }
     }
 
-    private void merken(Puzzle pz) {
-        puzzles.put(pz.name(), pz);
-        for (int i = 0; i < pz.ids().size(); i++) {
-            idIndex.put(pz.ids().get(i), i);
-            idPuzzle.put(pz.ids().get(i), pz.name());
+    private void merken(Instanz in) {
+        instanzen.put(in.schluessel(), in);
+        for (int i = 0; i < in.ids.size(); i++) {
+            teile.put(in.ids.get(i), new Teil(in, i));
         }
     }
 
-    private ItemStack teil(Puzzle pz, int idx) {
+    private void entfernen(Instanz in) {
+        if (in == null) {
+            return;
+        }
+        instanzen.remove(in.schluessel());
+        for (int id : in.ids) {
+            teile.remove(id);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private ItemStack teilItem(Instanz in, int idx) {
         ItemStack it = new ItemStack(Material.FILLED_MAP);
         MapMeta m = (MapMeta) it.getItemMeta();
-        @SuppressWarnings("deprecation")
-        MapView v = Bukkit.getMap(pz.ids().get(idx));
-        m.setMapView(v);
+        m.setMapView(Bukkit.getMap(in.ids.get(idx)));
         m.displayName(Component.text("Puzzleteil", NamedTextColor.GOLD).decoration(TextDecoration.ITALIC, false));
         it.setItemMeta(m);
         return it;
     }
 
-    private Integer index(ItemStack it, Puzzle pz) {
+    private static List<ItemStack> buendel(List<ItemStack> stuecke, String name) {
+        List<ItemStack> out = new ArrayList<>();
+        for (int i = 0; i < stuecke.size(); i += BUENDEL) {
+            ItemStack b = new ItemStack(Material.BUNDLE);
+            BundleMeta m = (BundleMeta) b.getItemMeta();
+            m.setItems(new ArrayList<>(stuecke.subList(i, Math.min(stuecke.size(), i + BUENDEL))));
+            m.displayName(Component.text("Puzzle " + name, NamedTextColor.GOLD).decoration(TextDecoration.ITALIC, false));
+            b.setItemMeta(m);
+            out.add(b);
+        }
+        return out;
+    }
+
+    private Teil teil(ItemStack it) {
         if (it == null || it.getType() != Material.FILLED_MAP || !(it.getItemMeta() instanceof MapMeta m) || !m.hasMapView()) {
             return null;
         }
         MapView v = m.getMapView();
-        if (v == null || !pz.name().equals(idPuzzle.get(v.getId()))) {
-            return null;
-        }
-        return idIndex.get(v.getId());
+        return v == null ? null : teile.get(v.getId());
     }
 
     private static ItemFrame rahmen(Block b, BlockFace f) {
@@ -458,13 +692,6 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
             }
         }
         return null;
-    }
-
-    private static BlockFace horizontal(BlockFace f) {
-        return switch (f) {
-            case NORTH, SOUTH, EAST, WEST -> f;
-            default -> BlockFace.NORTH;
-        };
     }
 
     private static BlockFace rechtsVon(BlockFace f) {
@@ -482,6 +709,11 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
         }
     }
 
+    private static String zeit(long ms) {
+        long s = ms / 1000;
+        return String.format(Locale.ROOT, "%d:%02d", s / 60, s % 60);
+    }
+
     private static List<String> filter(List<String> l, String pre) {
         String p = pre.toLowerCase(Locale.ROOT);
         return l.stream().filter(x -> x.toLowerCase(Locale.ROOT).startsWith(p)).toList();
@@ -491,23 +723,42 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
         s.sendMessage(LegacyComponentSerializer.legacySection().deserialize(text));
     }
 
-    // ---------------------------------------------------------------- Speicher
+    // ================================================================ Speicher
 
     private void laden() {
         if (!datenDatei.isFile()) {
             return;
         }
         YamlConfiguration y = YamlConfiguration.loadConfiguration(datenDatei);
-        ConfigurationSection sec = y.getConfigurationSection("puzzles");
-        if (sec == null) {
-            return;
-        }
-        for (String n : sec.getKeys(false)) {
-            ConfigurationSection c = sec.getConfigurationSection(n);
-            if (c == null) {
-                continue;
+        ConfigurationSection ps = y.getConfigurationSection("puzzles");
+        if (ps != null) {
+            for (String n : ps.getKeys(false)) {
+                ConfigurationSection c = ps.getConfigurationSection(n);
+                if (c != null) {
+                    puzzles.put(n, new Puzzle(n, c.getString("datei", ""), c.getInt("breite"), c.getInt("hoehe")));
+                }
             }
-            merken(new Puzzle(n, c.getString("datei", ""), c.getInt("breite"), c.getInt("hoehe"), c.getIntegerList("ids")));
+        }
+        ConfigurationSection is = y.getConfigurationSection("instanzen");
+        if (is != null) {
+            for (String n : is.getKeys(false)) {
+                ConfigurationSection pn = is.getConfigurationSection(n);
+                if (pn == null || !puzzles.containsKey(n)) {
+                    continue;
+                }
+                for (String u : pn.getKeys(false)) {
+                    ConfigurationSection c = pn.getConfigurationSection(u);
+                    if (c == null) {
+                        continue;
+                    }
+                    try {
+                        merken(new Instanz(n, UUID.fromString(u), c.getString("spieler", "?"), c.getIntegerList("ids"),
+                                c.getLong("start"), c.getLong("geloest")));
+                    } catch (IllegalArgumentException ignored) {
+                        // kaputte UUID überspringen
+                    }
+                }
+            }
         }
     }
 
@@ -518,7 +769,13 @@ public final class Bildpuzzle extends JavaPlugin implements TabCompleter {
             y.set(p + "datei", pz.datei());
             y.set(p + "breite", pz.breite());
             y.set(p + "hoehe", pz.hoehe());
-            y.set(p + "ids", pz.ids());
+        }
+        for (Instanz in : instanzen.values()) {
+            String p = "instanzen." + in.puzzle + "." + in.spieler + ".";
+            y.set(p + "spieler", in.spielerName);
+            y.set(p + "ids", in.ids);
+            y.set(p + "start", in.start);
+            y.set(p + "geloest", in.geloest);
         }
         try {
             y.save(datenDatei);
