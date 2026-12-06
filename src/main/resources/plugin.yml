@@ -1,5 +1,5 @@
 name: Bildpuzzle
-version: '1.2.0'
+version: '1.2.1'
 main: net.auroracraft.bildpuzzle.Bildpuzzle
 api-version: '26.3'
 description: Bild in Kartenteile zerlegen, gemischt verteilen und Lösung prüfen – für AuroraCraft-Events.

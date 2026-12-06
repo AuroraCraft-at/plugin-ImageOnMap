@@ -15,7 +15,7 @@ Eigener Code – ersetzt ImageOnMap (QuartzLib läuft nicht mehr auf 26.x).
 - `/puzzle ergebnis <name>` – Rangliste nach Zeit; `/puzzle reset <name>` – neue Runde
 - `/puzzle liste`, `/puzzle loeschen <name>`
 
-**Mit Arena:** jeder Spieler bekommt ein Feld und wird hingebracht; Teile legen/drehen/herausnehmen nur auf dem eigenen Feld (Admins: schleichend), Rahmen sind unzerstörbar. Abgabe per **Buzzer**: richtig → Zeit + Platz für alle, falsch → 15 s Sperre.
+**Mit Arena:** jeder Spieler bekommt ein Feld, sein Inventar wird geleert und er wird hingebracht; Teile legen/drehen/herausnehmen nur auf dem eigenen Feld (Admins: schleichend), Rahmen sind unzerstörbar. Abgabe per **Buzzer**: richtig → Zeit + Platz für alle, falsch → 15 s Sperre.
 
 **Ohne Arena:** fertige Puzzles werden automatisch erkannt (Wand oder Boden, alle Teile gleich gedreht) und mit Zeit und Platz für alle angesagt.
 

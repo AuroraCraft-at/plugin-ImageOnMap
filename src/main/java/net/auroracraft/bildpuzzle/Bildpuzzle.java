@@ -478,6 +478,7 @@ public final class Bildpuzzle extends JavaPlugin implements Listener {
             Instanz in = new Instanz(pz.name(), p.getUniqueId(), p.getName(), ids, System.currentTimeMillis(), 0);
             if (mitArena) {
                 in.feld = feldNr++;
+                p.getInventory().clear(); // Event-Server: Inventar leeren, damit Platz und Ordnung ist
                 p.teleport(feldStart(in.feld));
             }
             merken(in);
