@@ -1,0 +1,15 @@
+name: Bildpuzzle
+version: '1.0.0'
+main: net.auroracraft.bildpuzzle.Bildpuzzle
+api-version: '26.3'
+description: Bild in Kartenteile zerlegen, gemischt verteilen und Lösung prüfen – für AuroraCraft-Events.
+authors: [AuroraCraft]
+commands:
+  puzzle:
+    description: Bildpuzzle verwalten
+    usage: /puzzle
+    aliases: [bildpuzzle]
+permissions:
+  bildpuzzle.admin:
+    description: Puzzles anlegen, verteilen und prüfen
+    default: op
